@@ -8,8 +8,16 @@ struct ConfigDescItem
 };
 
 static const ConfigDescItem CONFIG_DESC[] = {
-    {"ssid", "WiFi network name to connect to"},
-    {"password", "WiFi password"},
+    {"ssid", "WiFi network #0 (primary)"},
+    {"password", "WiFi password #0"},
+    {"ssid1", "WiFi network #1 (optional)"},
+    {"password1", "WiFi password #1"},
+    {"ssid2", "WiFi network #2 (optional)"},
+    {"password2", "WiFi password #2"},
+    {"ssid3", "WiFi network #3 (optional)"},
+    {"password3", "WiFi password #3"},
+    {"ssid4", "WiFi network #4 (optional)"},
+    {"password4", "WiFi password #4"},
     {"wifitimeout", "Seconds before WiFi reconnect (default 60)"},
     {"maxconnecttimeout", "Max WiFi connect attempts (default 60)"},
     {"havetorestart", "1 = restart if WiFi fails repeatedly"},
@@ -17,7 +25,10 @@ static const ConfigDescItem CONFIG_DESC[] = {
     {"logslots", "In-memory log ring size 4-48 (default 16)"},
     {"checkinurl", "Server URL for check-in POST"},
     {"checkintime", "Check-in interval seconds (default 600)"},
-    {"checkconnectiontime", "Connection health check interval (default 600)"},
+    {"checkconnectiontime", "Connection health check interval seconds (default 600)"},
+    {"talkurl", "Hello server base URL (fallback if pinghost fails)"},
+    {"pinghost", "IP or hostname to ping for connection check and /ping"},
+    {"pingport", "TCP port if ICMP ping blocked (default 888)"},
     {"otaurl", "Firmware OTA update URL base"},
     {"otahost", "OTA host name"},
     {"otatime", "OTA check interval seconds (default 600)"},
@@ -64,10 +75,26 @@ const char *configDescFor(const char *key)
 
 String configRowHtml(const String &k, const String &v)
 {
-    return String("<tr><td>") + k + "</td><td class=\"desc\">" + configDescFor(k.c_str()) +
-           "</td><td><label class=\"val\" id=" + k + "value>" + v +
-           "</label></td><td><input id=" + k + " type=\"text\" value=\"" + v +
-           "\"></td><td><button class=\"btn btn-set\" type=\"button\" onClick=\"setvalue(this,'" + k +
-           "','" + v + "')\">Save</button></td><td><button class=\"btn btn-rm\" type=\"button\" onClick=\"remove('" +
-           k + "')\">Del</button></td></tr>";
+    String res;
+    res.reserve(k.length() * 4 + v.length() * 2 + 250);
+    res += "<tr><td>";
+    res += k;
+    res += "</td><td class=\"desc\">";
+    res += configDescFor(k.c_str());
+    res += "</td><td><label class=\"val\" id=";
+    res += k;
+    res += "value>";
+    res += v;
+    res += "</label></td><td><input id=";
+    res += k;
+    res += " type=\"text\" value=\"";
+    res += v;
+    res += "\"></td><td><button class=\"btn btn-set\" type=\"button\" onClick=\"setvalue(this,'";
+    res += k;
+    res += "','";
+    res += v;
+    res += "')\">Save</button></td><td><button class=\"btn btn-rm\" type=\"button\" onClick=\"remove('";
+    res += k;
+    res += "')\">Del</button></td></tr>";
+    return res;
 }
