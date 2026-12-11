@@ -596,7 +596,21 @@ const char configfile_html[] PROGMEM = R"rawliteral(
           setTimeout(() => { t.classList.remove("show"); }, 3000);
         }
       }
+function renderPorts(o) {
+  const list = o?.ports_status?.ports || [];
 
+  list.forEach((p) => {
+    const el = document.getElementById(p.port.toLowerCase());
+    if (!el) return;
+
+    const state = (p.logic_val === 1 || p.logic === "HIGH") ? "HIGH" : "LOW";
+    const remSec = Number(p.remaining_sec ?? 0);
+
+    el.innerHTML = (p.is_timed && remSec > 0)
+      ? `${state}(${remSec.toFixed(2)}s)`
+      : state;
+  });
+}
       function deleteallconfig() {
         if (confirm("Reset all device configurations to default?")) {
           var xhr = new XMLHttpRequest();
@@ -722,24 +736,9 @@ const char configfile_html[] PROGMEM = R"rawliteral(
             var a0 = document.getElementById("a0");
             if (a0 && o.a0 !== undefined) a0.innerHTML = o.a0;
 
-            var d1 = document.getElementById("d1");
-            if (d1 && o.d1 !== undefined) d1.innerHTML = o.d1 ? "HIGH" : "LOW";
+             renderPorts(o);
 
-            var d2 = document.getElementById("d2");
-            if (d2 && o.d2 !== undefined) d2.innerHTML = o.d2 ? "HIGH" : "LOW";
-
-            var d5 = document.getElementById("d5");
-            if (d5 && o.d5 !== undefined) d5.innerHTML = o.d5 ? "HIGH" : "LOW";
-
-            var d6 = document.getElementById("d6");
-            if (d6 && o.d6 !== undefined) d6.innerHTML = o.d6 ? "HIGH" : "LOW";
-
-            var d7 = document.getElementById("d7");
-            if (d7 && o.d7 !== undefined) d7.innerHTML = o.d7 ? "HIGH" : "LOW";
-
-            var d8 = document.getElementById("d8");
-            if (d8 && o.d8 !== undefined) d8.innerHTML = o.d8 ? "HIGH" : "LOW";
-
+            
             var message = document.getElementById("message");
             if (message && o.message !== undefined) message.innerHTML = o.message;
 
@@ -808,17 +807,17 @@ const char configfile_html[] PROGMEM = R"rawliteral(
             <div class="reading-card accent-orange">
               <div class="card-icon">🔌</div>
               <div class="card-label">D1 / D2 Relays</div>
-              <div class="card-value"><span id="d1">LOW</span> / <span id="d2">LOW</span></div>
+              <div class="card-label"><span id="d1">LOW</span> / <span id="d2">LOW</span></div>
             </div>
             <div class="reading-card accent-indigo">
               <div class="card-icon">⚡</div>
               <div class="card-label">D5 / D6 Relays</div>
-              <div class="card-value"><span id="d5">LOW</span> / <span id="d6">LOW</span></div>
+              <div class="card-label"><span id="d5">LOW</span> / <span id="d6">LOW</span></div>
             </div>
             <div class="reading-card accent-blue">
               <div class="card-icon">💡</div>
               <div class="card-label">D7 / D8 Relays</div>
-              <div class="card-value"><span id="d7">LOW</span> / <span id="d8">LOW</span></div>
+              <div class="card-label"><span id="d7">LOW</span> / <span id="d8">LOW</span></div>
             </div>
           </div>
 
