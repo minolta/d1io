@@ -19,9 +19,8 @@
 #include <WiFiUdp.h>
 #include <Wire.h>
 
-
 #define JSON_BUF_SIZE 2024
-const String version = "140";
+const String version = "141";
 String name = "d1io";
 const String type = "D1IO";
 void loadconfigtoram();
@@ -145,7 +144,7 @@ void loadconfigtoram() {
   configdata.wifitimeout = cfg.getIntConfig("checkconnectiontime", 600);
   configdata.readdhttime = cfg.getIntConfig("readdhttime", 60);
   otahost = cfg.getConfig("otahost", "point.pixka.me");
-   configdata.checkinurl =
+  configdata.checkinurl =
       cfg.getConfig("checkinurl", "http://192.168.88.5:888/rest/iot/checkin");
   configdata.updatetimestampurl =
       cfg.getConfig("updatetimestampurl", "http://192.168.88.130/timestamp");
@@ -540,9 +539,9 @@ void checkin() {
 
     HTTPClient http;
     String h = configdata.checkinurl;
-    
-     cfg.getConfig("checkinurl",
-                             "http://192.168.88.21:3333/rest/piserver/checkin");
+
+    cfg.getConfig("checkinurl",
+                  "http://192.168.88.21:3333/rest/piserver/checkin");
     http.begin(client, h);
     http.addHeader("Content-Type", "application/json");
     int httpCode = http.POST(postBody);

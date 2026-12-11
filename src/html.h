@@ -33,7 +33,7 @@ const char configfile_html[] PROGMEM = R"rawliteral(
       }
 
       .dashboard-container {
-        max-width: 1280px;
+        max-width: 1400px;
         margin: 0 auto;
       }
 
@@ -145,11 +145,11 @@ const char configfile_html[] PROGMEM = R"rawliteral(
       /* Content Layout */
       .dashboard-content {
         display: grid;
-        grid-template-columns: 1fr 1fr;
+        grid-template-columns: minmax(320px, 420px) 1fr;
         gap: 2rem;
       }
 
-      @media (max-width: 1024px) {
+      @media (max-width: 1100px) {
         .dashboard-content {
           grid-template-columns: 1fr;
         }
@@ -337,6 +337,7 @@ const char configfile_html[] PROGMEM = R"rawliteral(
         width: 100%%;
         border-collapse: collapse;
         font-size: 0.85rem;
+        min-width: 720px;
       }
 
       #customers th, #customers td {
@@ -352,6 +353,26 @@ const char configfile_html[] PROGMEM = R"rawliteral(
         text-transform: uppercase;
         font-size: 0.725rem;
         letter-spacing: 0.06em;
+      }
+
+      #customers th:nth-child(1),
+      #customers td:nth-child(1) {
+        white-space: nowrap;
+        font-weight: 600;
+      }
+
+      #customers th:nth-child(4),
+      #customers td:nth-child(4) {
+        min-width: 250px;
+        width: 38%%;
+      }
+
+      #customers th:nth-child(5),
+      #customers td:nth-child(5),
+      #customers th:nth-child(6),
+      #customers td:nth-child(6) {
+        width: 1%%;
+        white-space: nowrap;
       }
 
       #customers tr {
@@ -386,6 +407,12 @@ const char configfile_html[] PROGMEM = R"rawliteral(
         transition: all 0.2s ease;
         outline: none;
         width: 100%%;
+      }
+
+      #customers td input {
+        min-width: 230px;
+        width: 100%%;
+        font-family: 'JetBrains Mono', monospace;
       }
 
       input:focus {
@@ -506,6 +533,17 @@ const char configfile_html[] PROGMEM = R"rawliteral(
       .input-group input {
         flex: 1;
         min-width: 120px;
+      }
+
+      #newconfigname {
+        flex: 1;
+        min-width: 160px;
+      }
+
+      #newvalue {
+        flex: 2;
+        min-width: 240px;
+        font-family: 'JetBrains Mono', monospace;
       }
 
       .danger-zone {
