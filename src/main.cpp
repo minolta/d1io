@@ -1,36 +1,35 @@
+#include "Apmode.h"
+#include "Configfile.h"
+#include "checkconnection.h"
+#include "config_desc.h"
+#include "html.h"
+#include "memlog.h"
+#include "moveavg.h"
+#include <Adafruit_Sensor.h>
 #include <Arduino.h>
 #include <ArduinoJson.h>
-#include <SPI.h>
-#include <Adafruit_Sensor.h>
 #include <DHT.h>
 #include <DHT_U.h>
-#include "Apmode.h"
 #include <ESP8266WiFi.h>
-#include <ESP8266WiFiMulti.h>
 #include <ESP8266httpUpdate.h>
-#include <Ticker.h>
-#include <Wire.h>
-#include <EEPROM.h>
-#include <NTPClient.h>
-#include <WiFiUdp.h>
-#include <ESP8266Ping.h>
-#include <LITTLEFS.h>
-#include "Configfile.h"
-
 #include <ESPAsyncTCP.h>
 #include <ESPAsyncWebServer.h>
-#include "checkconnection.h"
+#include <NTPClient.h>
+#include <Ticker.h>
+#include <WiFiUdp.h>
+#include <Wire.h>
+#include <PortTimerController.h>
 
-#define jsonbuffersize 1024
-const String version = "116";
+PortTimerController io;
+#define JSON_BUF_SIZE 2024
+const String version = "143";
 String name = "d1io";
 const String type = "D1IO";
 void loadconfigtoram();
-void configdatatofile();
-void configwww();
 void checkport();
+void updateNTP();
 Configfile cfg("/config.cfg");
-
+time_t realtime();
 WiFiUDP ntpUDP;
 NTPClient timeClient(ntpUDP);
 String formattedDate;
@@ -38,11 +37,7 @@ String dayStamp;
 String timeStamp;
 int isDisconnect = false;
 int wifitimeout = 0; // สำหรับบอกว่าหมดเวลายังที่ติดต่อ wifi ไม่ได้
-#define ADDR 100
-#define jsonsize 1500
-
-StaticJsonDocument<jsonsize> doc;
-// char jsonChar[jsonsize];
+unsigned long timestamp, difftimevalue;
 int updatentptime = 0;
 int makestatuscount = 0;
 long uptime = 0;
@@ -60,14 +55,22 @@ long loadcount = 0;
 double loadav = 0;
 double loadtotal = 0;
 int runstatus = 0;
+unsigned long nextreadsoi = 0;
 #define ioport 7
+
+const int soisensorPin =
+    A0; // Connect the sensor's AOUT pin to Arduino Analog pin A0
+int AirValue = 840;
+
+// WaterValue: The raw sensor reading when the probe is placed in a glass of
+// water. This value is treated as 100% moisture.
+int WaterValue = 470;
 
 extern "C"
 {
 #include "user_interface.h"
 }
 long counttime = 0;
-String hosttraget = "point.pixka.me:2222";
 String otahost = "point.pixka.me";
 String updateString = "/espupdate/d1io/" + version;
 String message = "";
@@ -89,6 +92,11 @@ struct
   int ntpupdatetime = 600;
   int wifitimeout = 60;
   int readdhttime = 600;
+  int timezone = 25000;
+  int havesoisensor = 0;
+  int readnextsoi = 1000;
+  String updatetimestampurl;
+  String checkinurl;
 } configdata;
 class Dhtbuffer
 {
@@ -98,24 +106,11 @@ public:
   int count;
 };
 
-class Wifidata
-{
-public:
-  char ssid[50];
-  char password[50];
-};
-Wifidata wifidata;
-String p;
-String s;
-
 Dhtbuffer dhtbuffer;
 Ticker flipper;
 #define b_led 2 // 1 for ESP-01, 2 for ESP-12
-ESP8266WiFiMulti WiFiMulti;
-
-// ESP8266WebServer server(80);
+boolean findsoinow = false;
 AsyncWebServer server(80);
-// Timer t, t2;
 boolean busy = false;
 int count = 0;
 #define DHTPIN D3     // Pin which is connected to the DHT sensor.
@@ -153,11 +148,124 @@ void loadconfigtoram()
   configdata.checkintime = cfg.getIntConfig("checkintime", 600);
   configdata.otatime = cfg.getIntConfig("otatime", 600);
   configdata.ntpupdatetime = cfg.getIntConfig("ntpupdatetime", 600);
-  configdata.wifitimeout = cfg.getIntConfig("wifitimeout", 60);
+  configdata.wifitimeout = cfg.getIntConfig("checkconnectiontime", 600);
   configdata.readdhttime = cfg.getIntConfig("readdhttime", 60);
   otahost = cfg.getConfig("otahost", "point.pixka.me");
-}
+  configdata.checkinurl =
+      cfg.getConfig("checkinurl", "http://192.168.88.5:888/rest/iot/checkin");
+  configdata.updatetimestampurl =
+      cfg.getConfig("updatetimestampurl", "http://192.168.88.130/timestamp");
+  configdata.timezone = cfg.getIntConfig("timezone", 25000);
+  configdata.havesoisensor = cfg.getIntConfig("havesoisensor", 0);
+  configdata.readnextsoi = cfg.getIntConfig("readnextsoi", 10000);
+  AirValue = cfg.getIntConfig("airvalue", 840);
+  WaterValue = cfg.getIntConfig("wetvalue", 470);
+  memlogSetSlots(cfg.getIntConfig("logslots", 16));
 
+  String otaurl =
+      cfg.getConfig("otaurl", "http://192.168.88.5:888/rest/fw/update/d1io/");
+  if (otaurl.indexOf("/update/sensor/") >= 0 ||
+      otaurl.indexOf("/espupdate/sensor/") >= 0)
+  {
+    otaurl.replace("/update/sensor/", "/update/d1io/");
+    otaurl.replace("/espupdate/sensor/", "/espupdate/d1io/");
+    cfg.addConfig("otaurl", otaurl);
+  }
+}
+unsigned long getUptime() { return millis() / 1000; }
+void havesoi()
+{
+  if (configdata.havesoisensor && millis() >= nextreadsoi)
+  {
+
+    int moisture = analogRead(soisensorPin);
+    a0value = moisture;
+    Serial.print("A0 read is:");
+    Serial.println(a0value);
+    Serial.print("Air:");
+    Serial.println(AirValue);
+
+    Serial.print("Wet:");
+    Serial.println(WaterValue);
+    if (AirValue == WaterValue)
+    { // ถ้าเท่ากันมันจะ ERROR
+      cfg.addConfig("wetvalue", String(WaterValue - 10));
+      WaterValue -= 10;
+    }
+    int moisturePercent = map(moisture, AirValue, WaterValue, 0, 100);
+    pfHum = moisturePercent;
+    Serial.print("Read Soi Sensore  ");
+    Serial.print("Value ");
+    Serial.print(a0value);
+    Serial.print("  ");
+
+    Serial.print(pfHum);
+    Serial.println(" %");
+
+    message = "read soi " + String(pfHum) + String("%");
+    char logmsg[28];
+    snprintf(logmsg, sizeof(logmsg), "pct=%d raw=%d", moisturePercent,
+             moisture);
+    memlogAdd(MEMLOG_SOI, moisturePercent, logmsg);
+    nextreadsoi = millis() + configdata.readnextsoi;
+  }
+}
+void updateTime()
+{
+  if (WiFi.status() != WL_CONNECTED)
+  {
+    Serial.println(
+        F("updateTime: WiFi not connected, skipping HTTP timestamp sync"));
+    updateNTP();
+    return;
+  }
+  WiFiClient client;
+  HTTPClient http;
+  http.setTimeout(3000);
+  http.begin(client, configdata.updatetimestampurl);
+
+  int httpResponseCode = http.GET();
+
+  if (httpResponseCode == 200)
+  {
+    String payload = http.getString();
+    Serial.println("HTTP Response Code: " + String(httpResponseCode));
+    Serial.println("Received JSON:");
+    Serial.println(payload);
+
+    DynamicJsonDocument ddd(200);
+    deserializeJson(ddd, payload);
+    String tt = ddd["timestamp"].as<String>();
+
+    char *endptr;
+    unsigned long number = strtoul(tt.c_str(), &endptr, 10);
+
+    if (*endptr == '\0')
+    {
+      Serial.print("Conversion successful: ");
+      Serial.println(number);
+
+      timestamp = number;
+      difftimevalue = number - (millis() / 1000);
+      timeClient.setEpochTime(number);
+    }
+    else
+    {
+      Serial.print("Conversion failed. Found non-numeric character: ");
+      Serial.println(*endptr);
+      updateNTP();
+    }
+  }
+  else
+  {
+    Serial.print("HTTP request failed, error code: ");
+    Serial.print(httpResponseCode);
+    Serial.println(" " + configdata.updatetimestampurl);
+    updateNTP();
+  }
+
+  http.end();
+}
 void configdatatofile()
 {
   // cfg.addConfig("va0", configdata.va0);
@@ -199,19 +307,13 @@ void initConfig()
   cfg.addConfig("havesht", 0);
   cfg.addConfig("havesonic", 0);
   cfg.addConfig("haveoled", 0);
+  cfg.addConfig("logslots", 16);
+  cfg.addConfig("otaurl", "http://192.168.88.5:888/rest/fw/update/d1io/");
+  cfg.addConfig("talkurl", "http://192.168.88.21:3334/hello");
+  cfg.addConfig("pinghost", "192.168.88.21");
+  cfg.addConfig("pingport", 888);
 }
 Portio ports[ioport];
-const char index_html[] PROGMEM = R"rawliteral(
-<!DOCTYPE HTML><html><head>
-  <title>ESP WIFI </title>
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  </head><body>
-  <form action="/get">
-    SSID: <input type="text" name="ssid">
-    PASSWORD: <input type="password" name="password">
-    <input type="submit" value="Submit">
-  </form><br>
-</body></html>)rawliteral";
 
 void setAPMode()
 {
@@ -257,6 +359,68 @@ void readDHT()
     dhtbuffer.count = 120; // update buffer life time
   }
 }
+void findwetair()
+{
+
+  if (findsoinow)
+  {
+    canuseled = 0;
+    MoveAvg wet(15);
+    MoveAvg air(15);
+
+    Serial.println("Start find air and wet value wait in 1 min");
+    digitalWrite(2, 0);
+    for (int i = 0; i < 60; i++)
+    {
+      digitalWrite(2, !digitalRead(2));
+      delay(200);
+    }
+    for (int i = 0; i < 15; i++)
+    {
+      int a = analogRead(A0);
+      Serial.println(a);
+      wet.pushValue(a);
+      delay(2000);
+      digitalWrite(2, !digitalRead(2));
+    }
+
+    WaterValue = wet.av();
+    Serial.print("Wet value:");
+    Serial.println(WaterValue);
+    cfg.addConfig("wetvalue", WaterValue);
+    digitalWrite(2, 0);
+    Serial.println("find air wait in 1 min");
+    for (int i = 0; i < 60; i++)
+    {
+      digitalWrite(2, !digitalRead(2));
+      delay(200);
+    }
+    for (int i = 0; i < 15; i++)
+    {
+      int a = analogRead(A0);
+      Serial.println(a);
+      air.pushValue(a);
+      delay(2000);
+      digitalWrite(2, !digitalRead(2));
+    }
+
+    AirValue = air.av();
+    cfg.addConfig("airvalue", AirValue);
+    Serial.print("Air value:");
+    Serial.println(AirValue);
+
+    if (AirValue == WaterValue)
+    {
+      WaterValue -= 300;
+      cfg.addConfig("wetvalue", String(WaterValue));
+    }
+    canuseled = 1;
+    findsoinow = false;
+    char logmsg[28];
+    snprintf(logmsg, sizeof(logmsg), "cal wet=%d air=%d", WaterValue, AirValue);
+    memlogAdd(MEMLOG_SOI, WaterValue, logmsg);
+  }
+}
 void updateNTP()
 {
   timeClient.update();
@@ -279,7 +443,8 @@ void ota()
     return; // ออกเลยถ้ามีการ run อยู่
   WiFiClient client;
 
-  String urlfromfile = cfg.getConfig("otaurl", "http://192.168.88.21:2005/rest/fw/update/d1io/");
+  String urlfromfile =
+      cfg.getConfig("otaurl", "http://192.168.88.5:888/rest/fw/update/d1io/");
 
   String url = urlfromfile + version;
   Serial.println("CALL " + url);
@@ -289,27 +454,40 @@ void ota()
   case HTTP_UPDATE_FAILED:
     Serial.println("[update] Update failed.");
     message = "Update failed";
+    memlogAdd(MEMLOG_OTA, ESPhttpUpdate.getLastError(), message);
     break;
   case HTTP_UPDATE_NO_UPDATES:
     Serial.println("[update] Update no Update.");
     message = "Device already updated";
+    memlogAdd(MEMLOG_OTA, 0, message);
     break;
   case HTTP_UPDATE_OK:
     Serial.println("[update] Update ok."); // may not called we reboot the ESP
+    memlogAdd(MEMLOG_OTA, 200, "OTA ok reboot");
     break;
   }
 }
-
-void trytoota()
+String fulldate()
 {
-}
+  time_t t = realtime();
+  struct tm *timeinfo = localtime(&t);
 
+  char buffer[80];
+
+  // Format the time as "Thursday, August 28, 2025 16:33:25"
+  // %A = Full weekday name
+  // %B = Full month name
+  // %d = Day of the month (padded)
+  // %Y = Year with century
+  // %H = Hour (24-hour)
+  // %M = Minute (padded)
+  // %S = Second (padded)
+  strftime(buffer, sizeof(buffer), "%A, %B %d, %Y %H:%M:%S", timeinfo);
+  return String(buffer);
+}
 String makestatus()
 {
-  int f = 2048;
-  char b[f];
-  DynamicJsonDocument dd(f);
-  dd.clear();
+  DynamicJsonDocument dd(1536);
   dd["devicetype"] = "d1io";
   dd["name"] = name;
   dd["ip"] = WiFi.localIP().toString();
@@ -321,44 +499,62 @@ String makestatus()
   dd["heap"] = system_get_free_heap_size();
   dd["h"] = pfHum;
   dd["t"] = pfTemp;
-  dd["uptime"] = uptime;
+  dd["uptime"] = getUptime();
   dd["message"] = message;
   dd["dhtbuffer.time"] = dhtbuffer.count;
   dd["porttrick"] = porttrick;
   dd["counttime"] = counttime;
-  dd["savessid"] = wifidata.ssid;
-  dd["savepassword"] = wifidata.password;
+  dd["savessid"] = cfg.getConfig("ssid");
+  dd["savepassword"] = cfg.getConfig("password");
   dd["otatime"] = otatime;
-  dd["D1value"] = digitalRead(D1);
-  dd["d1"] = digitalRead(D1);
-  dd["D1closetime"] = ports[0].closetime;
-  dd["D1delay"] = ports[0].delay;
-  dd["D2value"] = digitalRead(D2);
-  dd["d2"] = digitalRead(D2);
-  dd["D2closetime"] = ports[1].closetime;
-  dd["D2delay"] = ports[1].delay;
-  dd["D5value"] = digitalRead(D5);
-  dd["d5"] = digitalRead(D5);
-  dd["D5closetime"] = ports[2].closetime;
-  dd["D5delay"] = ports[2].delay;
-  dd["D6value"] = digitalRead(D6);
-  dd["d6"] = digitalRead(D6);
-  dd["D6closetime"] = ports[3].closetime;
-  dd["D6delay"] = ports[3].delay;
-  dd["D7value"] = digitalRead(D7);
-  dd["d7"] = digitalRead(D7);
-  dd["D7closetime"] = ports[4].closetime;
-  dd["D7delay"] = ports[4].delay;
-  dd["D8value"] = digitalRead(D8);
-  dd["d8"] = digitalRead(D8);
-  dd["D8closetime"] = ports[5].closetime;
-  dd["D8delay"] = ports[5].delay;
+  String statusJson = io.getAllPortStatusJson();
+  DynamicJsonDocument statusDoc(2048);
+  DeserializationError err = deserializeJson(statusDoc, statusJson);
+
+  if (!err)
+  {
+    // กรณี 1A: ใส่ทั้ง object {"millis": ..., "ports": [...]} ไว้ใต้ key "ports_status"
+    dd["ports_status"] = statusDoc.as<JsonVariant>();
+
+    // หรือ กรณี 1B: ถ้าต้องการเฉพาะ array ของพอร์ตไว้ใต้ key "ports" ให้ใช้บรรทัดนี้แทน:
+    // dd["ports"] = statusDoc["ports"];
+  }
+  else
+  {
+    dd["ports_status_error"] = err.c_str();
+  }
+  // dd["D1value"] = digitalRead(D1);
+  // dd["d1"] = digitalRead(D1);
+  // dd["D1closetime"] = ports[0].closetime;
+  // dd["D1delay"] = ports[0].delay;
+  // dd["D2value"] = digitalRead(D2);
+  // dd["d2"] = digitalRead(D2);
+  // dd["D2closetime"] = ports[1].closetime;
+  // dd["D2delay"] = ports[1].delay;
+  // dd["D5value"] = digitalRead(D5);
+  // dd["d5"] = digitalRead(D5);
+  // dd["D5closetime"] = ports[2].closetime;
+  // dd["D5delay"] = ports[2].delay;
+  // dd["D6value"] = digitalRead(D6);
+  // dd["d6"] = digitalRead(D6);
+  // dd["D6closetime"] = ports[3].closetime;
+  // dd["D6delay"] = ports[3].delay;
+  // dd["D7value"] = digitalRead(D7);
+  // dd["d7"] = digitalRead(D7);
+  // dd["D7closetime"] = ports[4].closetime;
+  // dd["D7delay"] = ports[4].delay;
+  // dd["D8value"] = digitalRead(D8);
+  // dd["d8"] = digitalRead(D8);
+  // dd["D8closetime"] = ports[5].closetime;
+  // dd["D8delay"] = ports[5].delay;
   dd["config.havetorestart"] = configdata.havetorestart;
+  dd["havetorestart"] = configdata.havetorestart;
   dd["config.restarttime"] = configdata.restarttime;
   dd["config.havedht"] = configdata.havedht;
   dd["restarttime"] = restarttime;
   dd["ntptime"] = timeClient.getFormattedTime();
   dd["ntptimelong"] = timeClient.getEpochTime();
+  dd["fulldate"] = fulldate();
   dd["type"] = type;
   dd["datetime"] = formattedDate;
   dd["date"] = dayStamp;
@@ -366,20 +562,29 @@ String makestatus()
   dd["load"] = load;
   dd["loadav"] = loadav;
   dd["status"] = runstatus;
-  serializeJsonPretty(dd, b, f);
-  return String(b);
+  dd["wifitimeout"] = wifitimeout;
+  dd["config.connectiontime"] = configdata.wifitimeout;
+  dd["timestamp"] = timestamp;
+  dd["a0"] = a0value;
+  String res;
+  res.reserve(1536);
+  serializeJsonPretty(dd, res);
+  return res;
 }
-
+time_t realtime()
+{
+  return (time_t)(millis() / 1000) + difftimevalue + configdata.timezone;
+}
 void checkin()
 {
   long f = system_get_free_heap_size();
   if (!runstatus)
   {
-    DynamicJsonDocument dy(jsonbuffersize);
-    char b[jsonbuffersize];
+    DynamicJsonDocument dy(512);
     WiFiClient client;
     if (WiFi.status() != WL_CONNECTED) // รอการเชื่อมต่อ
     {
+      memlogAdd(MEMLOG_CHECKIN, -1, "no WiFi");
       return;
     }
     busy = true;
@@ -387,34 +592,43 @@ void checkin()
     dy["password"] = "";
     dy["ip"] = WiFi.localIP().toString();
     dy["uptime"] = uptime;
-    serializeJsonPretty(dy, b, jsonbuffersize);
+    String postBody;
+    postBody.reserve(256);
+    serializeJsonPretty(dy, postBody);
     dy.clear();
-    // put your main code here, to run repeatedly:
-    HTTPClient http; // Declare object of class HTTPClient
-    String h = cfg.getConfig("checkinurl", "http://192.168.88.21:3333/rest/piserver/checkin");
-    //"http://" + hosttraget + "/checkin";
-    http.begin(client, h);                              // Specify request destination
-    http.addHeader("Content-Type", "application/json"); // Specify content-type header
-    // http.addHeader("Authorization", "Basic VVNFUl9DTElFTlRfQVBQOnBhc3N3b3Jk");
-    int httpCode = http.POST(b);       // Send the request
-    String payload = http.getString(); // Get the response payload
+
+    HTTPClient http;
+    String h = configdata.checkinurl;
+
+    cfg.getConfig("checkinurl",
+                  "http://192.168.88.21:3333/rest/piserver/checkin");
+    http.begin(client, h);
+    http.addHeader("Content-Type", "application/json");
+    int httpCode = http.POST(postBody);
+    String payload = http.getString();
     Serial.print(" Http Code:");
-    Serial.println(httpCode); // Print HTTP return code
+    Serial.println(httpCode);
+    http.end();
     if (httpCode == 200)
     {
-      DynamicJsonDocument bbb(jsonbuffersize);
+      dy.clear();
       Serial.print(" Play load:");
-      Serial.println(payload); // Print request response payload
-      deserializeJson(bbb, payload);
-      // JsonObject obj = bbb.as<JsonObject>();
-      // String name = bbb["name"].as<String>();
-      String n = bbb["name"];
-      name = n;
-      cfg.addConfig("name", n);
+      Serial.println(payload);
+      deserializeJson(dy, payload);
+      name = dy["name"].as<String>();
       Serial.println(name);
+      memlogAdd(MEMLOG_CHECKIN, httpCode, name.c_str());
+    }
+    else if (httpCode == -1)
+    {
+      memlogAdd(MEMLOG_CHECKIN, httpCode, "reconnect");
+      WiFi.reconnect();
+    }
+    else
+    {
+      memlogAdd(MEMLOG_CHECKIN, httpCode, "checkin fail");
     }
 
-    http.end(); // Close connection
     busy = false;
     long l = system_get_free_heap_size();
     Serial.print("Use ram for checkin:");
@@ -423,22 +637,24 @@ void checkin()
 }
 void setport()
 {
-  ports[0].port = D1;
-  ports[0].name = "D1";
-  ports[1].port = D2;
-  ports[1].name = "D2";
+  // ports[0].port = D1;
+  // ports[0].name = "D1";
+  // ports[1].port = D2;
+  // ports[1].name = "D2";
 
-  ports[2].port = D5;
-  ports[2].name = "D5";
+  // ports[2].port = D5;
+  // ports[2].name = "D5";
 
-  ports[3].port = D6;
-  ports[3].name = "D6";
+  // ports[3].port = D6;
+  // ports[3].name = "D6";
 
-  ports[4].port = D7;
-  ports[4].name = "D7";
+  // ports[4].port = D7;
+  // ports[4].name = "D7";
 
-  ports[5].port = D8;
-  ports[5].name = "D8";
+  // ports[5].port = D8;
+  // ports[5].name = "D8";
+
+  // ไปใช้ io แทน
 }
 int getPort(String p)
 {
@@ -549,16 +765,18 @@ void flip()
     counttime--;
 
   // get the current state of GPIO1 pin
-  if (canuseled)
+  if (canuseled && !apmode)
     digitalWrite(b_led, !digitalRead(b_led)); // set pin to the opposite state
   dhtbuffer.count--;
 
-  checkport();
+  // ใช้ io.update() ใน loop() แทน
+  //  checkport();
 }
 
 // สำหรับนับว่า port ไหนทำงานบ้าง
 void portcheck()
 {
+  int d = 0;
   for (int i = 0; i < ioport; i++)
   {
     //  Serial.println("Check port " + ports[i].port);
@@ -569,6 +787,7 @@ void portcheck()
       Serial.print(ports[i].port);
       Serial.print(" Delay ");
       Serial.println(ports[i].delay);
+
       if (ports[i].delay == 0)
       {
         ports[i].run = 0;
@@ -576,9 +795,11 @@ void portcheck()
         Serial.println("End job");
       }
       else
-        runstatus = 1;
+        d = 1; // มีคนที่ใช้ port อยู่
     }
   }
+
+  runstatus = d;
 }
 /**
  * @brief setup port mode
@@ -586,20 +807,21 @@ void portcheck()
  */
 void setupport()
 {
-  pinMode(D1, OUTPUT);
-  pinMode(D2, OUTPUT);
-  pinMode(b_led, OUTPUT);
-  pinMode(D5, OUTPUT);
-  pinMode(D6, OUTPUT);
-  pinMode(D7, OUTPUT);
-  pinMode(D8, OUTPUT);
+  // pinMode(D1, OUTPUT);
+  // pinMode(D2, OUTPUT);
+  // pinMode(b_led, OUTPUT);
+  // pinMode(D5, OUTPUT);
+  // pinMode(D6, OUTPUT);
+  // pinMode(D7, OUTPUT);
+  // pinMode(D8, OUTPUT);
 
-  digitalWrite(D1, 0);
-  digitalWrite(D2, 0);
-  digitalWrite(D5, 0);
-  digitalWrite(D6, 0);
-  digitalWrite(D7, 0);
-  digitalWrite(D8, 0);
+  // digitalWrite(D1, 0);
+  // digitalWrite(D2, 0);
+  // digitalWrite(D5, 0);
+  // digitalWrite(D6, 0);
+  // digitalWrite(D7, 0);
+  // digitalWrite(D8, 0);
+  io.begin(LOW);
 }
 String intToEnable(int i)
 {
@@ -612,235 +834,7 @@ String intToEnable(int i)
     return String("Enable");
   }
 }
-const char configfile_html[] PROGMEM = R"rawliteral(
-<!DOCTYPE HTML><html><head>
-  <title>Config</title>
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta charset="UTF-8">
-  <style>
-    html {font-family: Arial; display: inline-block; text-align: center;}
-    h2 {font-size: 3.0rem;}
-    p {font-size: 3.0rem;}
-    body {max-width: 600px; margin:0px auto; padding-bottom: 25px;}
-    .switch {position: relative; display: inline-block; width: 120px; height: 68px} 
-    .switch input {display: none}
-    .slider {position: absolute; top: 0; left: 0; right: 0; bottom: 0; background-color: #ccc; border-radius: 6px}
-    .slider:before {position: absolute; content: ""; height: 52px; width: 52px; left: 8px; bottom: 8px; background-color: #fff; -webkit-transition: .4s; transition: .4s; border-radius: 3px}
-    input:checked+.slider {background-color: #b30000}
-    input:checked+.slider:before {-webkit-transform: translateX(52px); -ms-transform: translateX(52px); transform: translateX(52px)}
 
-#customers {
-    /* font-family: 'Karla', Tahoma, Varela, Arial, Helvetica, sans-serif; */
-    border-collapse: collapse;
-    width: 100%%;
-    /* font-size: 12px; */
-}
-#btn {
-  border: 1px solid #777;
-  background: #6e9e2d;
-  color: #fff;
-  font: bold 11px 'Trebuchet MS';
-  padding: 4px;
-  cursor: pointer;
-  -moz-border-radius: 4px;
-  -webkit-border-radius: 4px;
-}
-.button {
-  background-color: #4CAF50; /* Green */
-  border: none;
-  color: white;
-  padding: 15px 32px;
-  text-align: center;
-  text-decoration: none;
-  display: inline-block;
-  font-size: 16px;
-}
-#customers td,
-#customers th {
-    border: 1px solid #ddd;
-    padding: 8px;
-}
-
-
-/* #customers tr:nth-child(even){background-color: #f2f2f2;} */
-
-#customers tr:hover {
-    background-color: #ddd;
-}
-
-#customers th {
-    padding-top: 12px;
-    padding-bottom: 12px;
-    text-align: left;
-    background-color: #4CAF50;
-    color: white;
-}
-</style>
-
-<script>
-function deleteallconfig()
-{
-    var xhr = new XMLHttpRequest();
-    xhr.open("GET", "/resetconfig", true); 
-    xhr.send();
-}
-function remove(config)
-{
-    var xhr = new XMLHttpRequest();
-    xhr.open("GET", "/removeconfig?configname="+config, true); 
-
-     xhr.addEventListener("readystatechange", () => {
-     console.log(xhr.readystate);
-    if (xhr.readyState === 4 && xhr.status === 200) {
-     console.log(xhr.responseText);
-     location.reload();
-     }
- });
-    xhr.send();
-}
-function add()
-{
-  var xhr = new XMLHttpRequest();
-  var input = document.getElementById('newconfigname');
-  var value = document.getElementById('newvalue');
-  xhr.open("GET", "/setconfig?configname="+input.value+"&value="+value.value, true); 
-  xhr.addEventListener("readystatechange", () => {
-     console.log(xhr.readystate);
-    if (xhr.readyState === 4 && xhr.status === 200) {
-     console.log(xhr.responseText);
-     var o =  JSON.parse(xhr.responseText);
-     var t = document.getElementById('customers');
-     var row = t.insertRow();
-     row.innerHTML = "<td>"+o.setconfig+"</td><td>"+o.value+"</td><td><input value="+o.value+"></td>";
-     }
- });
-  xhr.send();
-}
-function setvalue(element,configname,value) {
-  console.log("Call",element);
-  var xhr = new XMLHttpRequest();
-  var input = document.getElementById(configname);
-
-  xhr.open("GET", "/setconfig?configname="+configname+"&value="+input.value, true); 
-  xhr.addEventListener("readystatechange", () => {
-     console.log(xhr.readystate);
-    if (xhr.readyState === 4 && xhr.status === 200) {
-     console.log(xhr.responseText);
-    var o =  JSON.parse(xhr.responseText);
-  var showvalue = document.getElementById(configname+'value');  
-  console.log('Showvalue',showvalue);
-  console.log('O',o);
-  showvalue.innerHTML = o.value
-    } else if (xhr.readyState === 4) {
-     console.log("could not fetch the data");
-     }
-        });
-  xhr.send();
-}
-
-
-setInterval(()=>{
-  
-  var xhr = new XMLHttpRequest();
-  xhr.open("GET", "/", true); 
-  xhr.addEventListener("readystatechange", () => {
-    if (xhr.readyState === 4 && xhr.status === 200) {
-    console.log(xhr.responseText);
-    var o =  JSON.parse(xhr.responseText);
-    console.log('O',o);
-    
-    var uptime = document.getElementById("uptime"); 
-    uptime.innerHTML = o.uptime 
-
-    var d1 = document.getElementById("d1"); 
-    d1.innerHTML = o.d1 
-
-var d2 = document.getElementById("d2"); 
-    d2.innerHTML = o.d2 
-
-var d3 = document.getElementById("d3"); 
-    d3.innerHTML = o.d3
-var d4 = document.getElementById("d4"); 
-    d4.innerHTML = o.d4
-var d5 = document.getElementById("d5"); 
-    d5.innerHTML = o.d5 
-
-var d6 = document.getElementById("d6"); 
-    d6.innerHTML = o.d6
-var d7 = document.getElementById("d7"); 
-    d7.innerHTML = o.d7
-var d8 = document.getElementById("d8"); 
-    d8.innerHTML = o.d8
-var t = document.getElementById("t"); 
-    t.innerHTML = o.t
-    var h = document.getElementById("h"); 
-    h.innerHTML = o.h
-    var version = document.getElementById("version"); 
-    version.innerHTML = o.version
-    var heap = document.getElementById("heap"); 
-    heap.innerHTML = o.heap
-       var name = document.getElementById("name"); 
-    name.innerHTML = o.name
-
-    } else if (xhr.readyState === 4) {
-     console.log("could not fetch the data");
-     }
-    });
-  xhr.send();
-  console.log('Call refresh');
-}
-, 500);
-
-
-</script>
-  </head><body>
- <table id="customers">
-  <tr>
-  <td>Config</td><td>value</td><td>Set</td><td>#</td><td>x</td>
-  </tr>
-  %CONFIG%
- </table>
-<hr>
-New Config <input id=newconfigname> <input id=newvalue> <button  id=btn onClick="add()">add </button>
-<hr>
-<button id=btn onClick="deleteallconfig()">Reset Config</button>
-<table id="customers">
-<tr>
-  <td>version</td><td><label id="version">0</label></td>
-    </tr><tr> 
-    <tr>
-  <td>heap</td><td><label id="heap">0</label></td>
-    </tr><tr> 
- <tr>
-  <td>uptime</td><td><label id="uptime">0</label></td>
-    </tr><tr> 
-  <td>D1</td><td><label id="d1">0</label></td>
-    </tr><tr> 
-  <td>D2</td><td><label id="d2">0</label></td>
-    </tr><tr> 
-  <td>D3</td><td><label id="d3">0</label></td>
-    </tr><tr> 
-  <td>D4</td><td><label id="d4">0</label></td>
-   </tr><tr> 
-  <td>D5</td><td><label id="d5">0</label></td>
-    </tr><tr> 
-  <td>D6</td><td><label id="d6">0</label></td>
-    </tr><tr> 
-  <td>D7</td><td><label id="d7">0</label></td>
-   </tr><tr> 
-  <td>D8</td><td><label id="d8">0</label></td>
-    </tr>
-    <tr>
-  <td>a0</td><td><label id="a0">0</label></td>
-     </tr><tr>  
-  <td>t</td><td><label id="t">0</label></td>
-  </tr>
-       <tr>
-  <td>h</td><td><label id="h">0</label></td>
-  </tr>
-
- </table>
-</body></html>)rawliteral";
 String fillconfig(const String &var)
 {
   // Serial.println(var);
@@ -853,118 +847,221 @@ String fillconfig(const String &var)
     {
       String v = dy[keyValue.key()];
       String k = keyValue.key().c_str();
-      tr += "<tr><td>" + k + "</td><td> <label id=" + k + "value>" + v + "</label> </td> <td> <input id = " + k + " value =\"" + v + "\"></td><td><button id=btn onClick=\"setvalue(this,'" + k + "','" + v + "')\">Set</button></td><td><button id=btn onClick=\"remove('" + k + "')\">Remove</button></td></tr>";
+      tr += configRowHtml(k, v);
     }
-    tr += "<tr><td>heap</td><td colspan=4>" + String(ESP.getFreeHeap()) + "</td></tr>";
+    tr +=
+        "<tr><td>heap</td><td class=\"desc\">Free RAM now</td><td colspan=4>" +
+        String(ESP.getFreeHeap()) + "</td></tr>";
 
     return tr;
   }
   return String();
 }
-void setHttp()
+void finddry(AsyncWebServerRequest *request)
 {
 
+  int dryvalue = analogRead(soisensorPin);
+  String s = "{\"airvalue\":" + String(dryvalue) + String("}");
+  cfg.addConfig("airvalue", dryvalue);
+  AirValue = dryvalue;
+  memlogAdd(MEMLOG_SOI, dryvalue, "cal air dry");
+  request->send(200, "application/json", s);
+
+  // หาเวลา diff เวลาเรียก time stamp จะเอา diff ไปบวกกับ millis()
+  // ทำให้ได้ค่าเวลาที่จริง
+}
+void findwet(AsyncWebServerRequest *request)
+{
+
+  int wetvalue = analogRead(soisensorPin);
+  String s = "{\"wetvalue\":" + String(wetvalue) + String("}");
+  cfg.addConfig("wetvalue", wetvalue);
+  WaterValue = wetvalue;
+  memlogAdd(MEMLOG_SOI, wetvalue, "cal wet");
+  request->send(200, "application/json", s);
+
+  // หาเวลา diff เวลาเรียก time stamp จะเอา diff ไปบวกกับ millis()
+  // ทำให้ได้ค่าเวลาที่จริง
+}
+void setHttp()
+{
+  server.on("/logs", HTTP_GET, [](AsyncWebServerRequest *request)
+            { request->send_P(200, "text/html", logs_html); });
+  server.on("/logs.json", HTTP_GET, [](AsyncWebServerRequest *request)
+            {
+    const size_t cap = memlogJsonCapacity();
+    char *buf = (char *)malloc(cap);
+    if (buf == nullptr) {
+      request->send(
+          500, "application/json",
+          "{\"logs\":[],\"count\":0,\"max\":0,\"heap\":0,\"error\":\"nomem\"}");
+      return;
+    }
+    if (memlogWriteJson(buf, cap, version.c_str()) == 0) {
+      free(buf);
+      request->send(
+          500, "application/json",
+          "{\"logs\":[],\"count\":0,\"max\":0,\"heap\":0,\"error\":\"json\"}");
+      return;
+    }
+    request->send(200, "application/json", buf);
+    free(buf); });
+  server.on("/logs/clear", HTTP_GET, [](AsyncWebServerRequest *request)
+            {
+    memlogClear();
+    request->send(200, "application/json", "{\"ok\":1}"); });
+  server.on("/resetconfig", HTTP_GET, [](AsyncWebServerRequest *request)
+            {
+    cfg.resettodefault();
+    loadconfigtoram();
+    request->send(200, "application/json",
+                  "{\"setconfig\":\"ok\",\"value\":\"ok\"}");
+    ESP.restart(); });
+  server.on("/findair", finddry);
+  server.on("/findwet", findwet);
   server.on("/restart", HTTP_GET, [](AsyncWebServerRequest *request)
-            { 
-             String re =  makestatus();
-              request->send(200, "application/json", re); 
-              ESP.restart(); });
+            {
+    String re = makestatus();
+    request->send(200, "application/json", re);
+    ESP.restart(); });
+  server.on("/ping", HTTP_GET, [](AsyncWebServerRequest *request)
+            {
+    String re = pingHostJson(&cfg);
+    request->send(200, "application/json", re); });
 
   server.on("/", HTTP_GET, [](AsyncWebServerRequest *request)
-            { 
-             String re =  makestatus();
-              request->send(200, "application/json", re); });
+            {
+    String re = makestatus();
+    AsyncWebServerResponse *response =
+        request->beginResponse(200, "application/json", re);
+    response->addHeader("Access-Control-Allow-Origin", "*");
+    response->addHeader("Access-Control-Max-Age", "10000");
+    response->addHeader("Access-Control-Allow-Methods", "PUT,POST,GET,OPTIONS");
+    response->addHeader("Access-Control-Allow-Headers", "*");
+    request->send(response); });
 
   server.on("/removeconfig", HTTP_GET, [](AsyncWebServerRequest *request)
-            { 
-        String v = request->arg("configname");
-        cfg.remove(v);
-        loadconfigtoram();
-  request->send(200, "application/json", "{\"remove\":\"" + v + "\"}"); });
+            {
+    String v = request->arg("configname");
+    cfg.remove(v);
+    loadconfigtoram();
+    request->send(200, "application/json", "{\"remove\":\"" + v + "\"}"); });
+  server.on("/findsoi", HTTP_GET, [](AsyncWebServerRequest *request)
+            {
+    findsoinow = true;
+    memlogAdd(MEMLOG_SOI, 0, "cal findsoi start");
+    request->send(200, "application/json",
+                  "{\"findsoi\":\"ok\",\"date\":\"" + fulldate() + "\"}"); });
+
   server.on("/setconfigwww", HTTP_GET, [](AsyncWebServerRequest *request)
             { request->send_P(200, "text/html", configfile_html, fillconfig); });
   server.on("/stop", HTTP_GET, [](AsyncWebServerRequest *request)
-            { String p = request->arg("port");
-             int portint =  getPort(p);
-             stop(portint);
-              request->send(200, "application/json", "{\"stop\":\"" + p + "\"}"); });
+            {
+    String p = request->arg("port");
+    int portint = getPort(p);
+    stop(portint);
+    request->send(200, "application/json", "{\"stop\":\"" + p + "\"}"); });
   server.on("/allconfig", HTTP_GET, [](AsyncWebServerRequest *request)
-            { 
-              DynamicJsonDocument o  = cfg.getAll();
-             char b[jsonbuffersize];
-              serializeJsonPretty(o,b,jsonbuffersize); 
-              request->send(200, "application/json", b); });
+            {
+    DynamicJsonDocument o = cfg.getAll();
+    String b;
+    serializeJsonPretty(o, b);
+    request->send(200, "application/json", b); });
+
+
+
+
   server.on("/run", HTTP_GET, [](AsyncWebServerRequest *request)
-            { 
-                Serial.println("Run");
-  String p = request->arg("port");
-  char b[jsonbuffersize];
-  DynamicJsonDocument dy(jsonbuffersize);
-  if (p.equals("test"))
-  {
-    message = "test port ";
-    canuseled = 0;
-    // doc.clear();
+            {
+    Serial.println("Run");
+    String p = request->arg("port");
+    DynamicJsonDocument dy(1024);
+    if (p.equals("test")) {
+      message = "test port ";
+      canuseled = 0;
+      dy["status"] = "ok";
+      dy["port"] = p;
+      dy["mac"] = WiFi.macAddress();
+      dy["ip"] = WiFi.localIP().toString();
+      dy["name"] = name;
+      dy["uptime"] = uptime;
+      dy["ntptime"] = timeClient.getFormattedTime();
+      dy["ntptimelong"] = timeClient.getEpochTime();
+
+      String b;
+      serializeJsonPretty(dy, b);
+      AsyncWebServerResponse *response =
+          request->beginResponse(200, "application/json", b);
+      response->addHeader("Access-Control-Allow-Origin", "*");
+      response->addHeader("Access-Control-Max-Age", "10000");
+      response->addHeader("Access-Control-Allow-Methods",
+                          "PUT,POST,GET,OPTIONS");
+      response->addHeader("Access-Control-Allow-Headers", "*");
+      request->send(response);
+      for (int i = 0; i < 40; i++) {
+        digitalWrite(2, !digitalRead(2));
+        delay(200);
+      }
+      canuseled = 1;
+      return;
+    }
+    String v = request->arg("value");
+    String d = request->arg("delay");
+    String w = request->arg("wait");
+    Serial.println("Port: " + p + " value : " + v + " delay: " + d);
+    message = String("run port ") + String(p) + String(" value") +
+              String(" delay ") + String(d) + " " +
+              timeClient.getFormattedDate();
+    int value = v.toInt();
+    int port = getPort(p);
+    if (p.isEmpty()) {
+      port = D5;
+      v = "1";
+    }
+    
+    // ไปใช้ io แทน
+    // addTorun(port, d.toInt(), v.toInt(), w.toInt());
+    io.setPort(p.c_str(),v.toInt(),d.toFloat());
+    memlogAdd(MEMLOG_TASK, port, ("run " + p).c_str());
     dy["status"] = "ok";
     dy["port"] = p;
+    dy["runtime"] = d;
+    dy["value"] = value;
     dy["mac"] = WiFi.macAddress();
     dy["ip"] = WiFi.localIP().toString();
-    dy["name"] = name;
     dy["uptime"] = uptime;
-    dy["ntptime"] = timeClient.getFormattedTime();
-    dy["ntptimelong"] = timeClient.getEpochTime();
-
-    serializeJsonPretty(dy, b, jsonbuffersize);
-    request->send(200, "application/json", b);
-    for (int i = 0; i < 40; i++)
-    {
-      digitalWrite(2, !digitalRead(2));
-      delay(200);
-    }
-    canuseled = 1;
-    return;
-  }
-  String v =  request->arg("value");
-  String d =  request->arg("delay");
-  String w =  request->arg("wait");
-  Serial.println("Port: " + p + " value : " + v + " delay: " + d);
-  message = String("run port ") + String(p) + String(" value") + String(" delay ") + String(d) + " " + timeClient.getFormattedDate();
-  int value = v.toInt();
-  int port = getPort(p);
-  if (p == NULL)
-  {
-    port = D5;
-    v = "1";
-  }
-  addTorun(port, d.toInt(), v.toInt(), w.toInt());
-  dy["status"] = "ok";
-  dy["port"] = p;
-  dy["runtime"] = d;
-  dy["value"] = value;
-  dy["mac"] = WiFi.macAddress();
-  dy["ip"] = WiFi.localIP().toString();
-  dy["uptime"] = uptime;
-  serializeJsonPretty(dy, b, jsonbuffersize);
-   request->send(200, "application/json", b); });
+    String b;
+    serializeJsonPretty(dy, b);
+    AsyncWebServerResponse *response =
+        request->beginResponse(200, "application/json", b);
+    response->addHeader("Access-Control-Allow-Origin", "*");
+    response->addHeader("Access-Control-Max-Age", "10000");
+    response->addHeader("Access-Control-Allow-Methods", "PUT,POST,GET,OPTIONS");
+    response->addHeader("Access-Control-Allow-Headers", "*");
+    request->send(response); });
   server.on("/config", HTTP_GET, [](AsyncWebServerRequest *request)
-            { 
-            char b[jsonbuffersize];
-  DynamicJsonDocument configbuf = cfg.getAll();
-  serializeJsonPretty(configbuf, b, jsonbuffersize);
-  Serial.println(b);
-  Serial.println("get all config file");
-              request->send(200, "application/json", b); });
+            {
+    DynamicJsonDocument configbuf = cfg.getAll();
+    String b;
+    serializeJsonPretty(configbuf, b);
+    Serial.println(b);
+    Serial.println("get all config file");
+    request->send(200, "application/json", b); });
   server.on("/setconfig", HTTP_GET, [](AsyncWebServerRequest *request)
-            { 
-         String v = request->arg("configname");
-  String value = request->arg("value");
-  cfg.addConfig(v, value);
-  request->send(200, "application/json", "{\"setconfig\":\"" + v + "\",\"value\":\"" + value + "\"}"); });
+            {
+    String v = request->arg("configname");
+    String value = request->arg("value");
+    cfg.addConfig(v, value);
+    request->send(200, "application/json",
+                  "{\"setconfig\":\"" + v + "\",\"value\":\"" + value + "\"}");
+    loadconfigtoram(); });
+
   server.begin(); // เปิด TCP Server
   Serial.println("Server started");
 }
 void Apmoderun()
 {
+  digitalWrite(b_led, 0);
   ApMode ap("/config.cfg");
   ap.setapmodetime(cfg.getIntConfig("apmoderun", 2));
   ap.setApname("ESP_D1IO_" + WiFi.macAddress());
@@ -972,30 +1069,16 @@ void Apmoderun()
 }
 void wificonnect()
 {
-
-  WiFi.mode(WIFI_STA);
   Serial.println();
-  Serial.println("-----------------------------------------------");
-  Serial.println(cfg.getConfig("ssid", "forpi"));
-  Serial.println(cfg.getConfig("password", "04qwerty"));
-  Serial.println("-----------------------------------------------");
+  Serial.println(F("-----------------------------------------------"));
+  Serial.println(F("WiFi networks from config"));
+  Serial.println(F("-----------------------------------------------"));
 
-  WiFi.begin(cfg.getConfig("ssid", "forpi").c_str(), cfg.getConfig("password", "04qwerty").c_str());
-  Serial.print("connect.");
-  int ft = 0;
-  // display.clear();
-  while (WiFi.status() != WL_CONNECTED) // รอการเชื่อมต่อ
+  if (!wifiConnectBlocking(&cfg, configdata.maxconnecttimeout))
   {
-    delay(250);
-
-    ft++;
-    if (ft > configdata.maxconnecttimeout)
-    {
-      Serial.println("Connect main wifi timeout");
-      apmode = 1;
-      break;
-    }
-    Serial.print(".");
+    Serial.println(F("Connect main wifi timeout"));
+    apmode = 1;
+    digitalWrite(b_led, 1);
   }
 
   if (apmode)
@@ -1004,11 +1087,8 @@ void wificonnect()
   }
   else
   {
-
-    Serial.println(WiFi.localIP()); // แสดงหมายเลข IP ของ Server
-    String ip = WiFi.localIP().toString();
-    String mac = WiFi.macAddress();
-    Serial.println(mac); // แสดงหมายเลข IP ของ Server
+    Serial.println(WiFi.localIP());
+    Serial.println(WiFi.macAddress());
   }
 }
 
@@ -1016,12 +1096,15 @@ void setup()
 {
 
   Serial.begin(9600);
-  cfg.setbuffer(2048);
+  cfg.setbuffer(3048);
+
   if (!cfg.openFile())
   {
     initConfig();
   }
+
   loadconfigtoram();
+  flipper.attach(1, flip);
   setupport();
   setport();
 
@@ -1033,42 +1116,43 @@ void setup()
   // timeClient.setTimeOffset(25200); // Thailand +7 = 25200
   ota();
   checkin();
-  flipper.attach(1, flip);
+  updateTime();
+  nextreadsoi = millis() + configdata.readnextsoi;
 }
 
-void printIPAddressOfHost(const char *host)
-{
-  IPAddress resolvedIP;
-  if (!WiFi.hostByName(host, resolvedIP))
-  {
-    Serial.println("DNS lookup failed.  Count..." + String(configdata.restarttime));
-    Serial.flush();
-    // restarttime++; //เพิ่มขึ้น
-    if (restarttime > configdata.restarttime && configdata.havetorestart)
-      ESP.reset();
-  }
-  restarttime = 0; // ติดต่อได้ก็ reset ไปเลย
-  Serial.print(host);
-  Serial.print(" IP: ");
-  Serial.println(resolvedIP);
-}
-void checkinnow()
-{
-  checkin();
-}
+// void printIPAddressOfHost(const char *host)
+// {
+//   IPAddress resolvedIP;
+//   if (!WiFi.hostByName(host, resolvedIP))
+//   {
+//     Serial.println("DNS lookup failed.  Count..." +
+//     String(configdata.restarttime)); Serial.flush();
+//     // restarttime++; //เพิ่มขึ้น
+//     if (restarttime > configdata.restarttime && configdata.havetorestart)
+//       ESP.reset();
+//   }
+//   restarttime = 0; // ติดต่อได้ก็ reset ไปเลย
+//   Serial.print(host);
+//   Serial.print(" IP: ");
+//   Serial.println(resolvedIP);
+// }
+void checkinnow() { checkin(); }
 void checkintask()
 {
   if (checkintime > configdata.checkintime)
   {
     checkintime = 0;
+    memlogTask("checkin");
     checkin();
   }
 }
+
 void otatask()
 {
   if (otatime > configdata.otatime)
   {
     otatime = 0;
+    memlogTask("ota");
     ota();
   }
 }
@@ -1082,7 +1166,8 @@ void checkport()
 }
 void dhttask()
 {
-  if (configdata.havedht && readdhttime > configdata.readdhttime && dhtbuffer.count < 1)
+  if (configdata.havedht && readdhttime > configdata.readdhttime &&
+      dhtbuffer.count < 1)
   {
     readdhttime = 0;
     message = "Read DHT";
@@ -1091,23 +1176,21 @@ void dhttask()
 }
 void checkconneciontask()
 {
-
   if (wifitimeout > configdata.wifitimeout && !runstatus)
   {
     wifitimeout = 0;
-    if (WiFi.status() != WL_CONNECTED)
-    {
-      WiFi.reconnect();
-    }
-    else if (!runstatus && wifitimeout > configdata.wifitimeout)
-    { // ใช้สำหรับ check ว่า ยังติดต่อ server ได้เปล่าถ้าได้ก็ผ่านไป
-
-      int re = talktoServer(WiFi.localIP().toString(), name, uptime, &cfg);
-      if (re != 200 && configdata.havetorestart)
-      {
-        ESP.restart();
-      }
-    }
+    memlogTask("conn", WiFi.status());
+    Serial.println(F("Check connection"));
+    if (!checkConnection(&cfg, WiFi.localIP().toString(), name, uptime))
+      memlogAdd(MEMLOG_ERROR, WiFi.status(), "conn fail reconnect");
+  }
+}
+void checktimetask()
+{
+  if (updatentptime >= configdata.ntpupdatetime)
+  {
+    updatentptime = 0;
+    updateTime();
   }
 }
 void checkkey()
@@ -1126,7 +1209,12 @@ void checkkey()
     }
     if (k == 't')
     {
-      int re = talktoServer(WiFi.localIP().toString(), name, uptime, &cfg);
+      talktoServer(WiFi.localIP().toString(), name, uptime, &cfg);
+    }
+    if (k == 'p')
+    {
+      const bool ok = pingHostTarget(&cfg);
+      Serial.println(ok ? F("Ping OK") : F("Ping FAIL"));
     }
 
     if (k == 'd')
@@ -1143,4 +1231,8 @@ void loop()
   // dhttask();
   checkconneciontask();
   checkkey();
+  checktimetask();
+  havesoi();
+  findwetair();
+  io.update();
 }
