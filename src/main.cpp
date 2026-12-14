@@ -22,7 +22,7 @@
 
 PortTimerController io;
 #define JSON_BUF_SIZE 2024
-const String version = "143";
+const String version = "144";
 String name = "d1io";
 const String type = "D1IO";
 void loadconfigtoram();
@@ -809,7 +809,7 @@ void setupport()
 {
   // pinMode(D1, OUTPUT);
   // pinMode(D2, OUTPUT);
-  // pinMode(b_led, OUTPUT);
+  pinMode(b_led, OUTPUT);
   // pinMode(D5, OUTPUT);
   // pinMode(D6, OUTPUT);
   // pinMode(D7, OUTPUT);
@@ -967,9 +967,6 @@ void setHttp()
     String b;
     serializeJsonPretty(o, b);
     request->send(200, "application/json", b); });
-
-
-
 
   server.on("/run", HTTP_GET, [](AsyncWebServerRequest *request)
             {
